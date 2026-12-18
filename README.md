@@ -18,7 +18,7 @@ npx skills add gilhyun/random-typo
 
 - `random-typo start` — 지금 만드는 앱·웹 화면의 문구나 원고 본문에 오타를 한 번만 숨깁니다. 아직 작업물이 없으면 다음 작업물에 적용됩니다.
 - `random-typo stop` — 스킬이 심은 오타 중 남은 것만 자동으로 원래 철자로 되돌리고 검수를 끝냅니다.
-- `random-typo hint` — 아직 못 찾은 오타가 어느 부분에 있는지 확닌할 수 있습니다.
+- `random-typo hint` — 남은 오타가 몇 개이고 각각 어디쯤 있는지 확닌할 수 있습니다.
 
 오타를 전부 직접 고치면 AI가 다음에 작업물을 확인할 때 검수가 끝납니다. 새로 시작하려면 `random-typo start`를 입력하세요.
 

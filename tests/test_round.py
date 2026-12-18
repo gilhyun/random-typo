@@ -62,8 +62,8 @@ class RoundTests(unittest.TestCase):
         self.assertEqual(self.output.stat().st_mtime_ns, before)
         self.assertEqual(self.output.read_bytes(), original)
         for lang, messages in game.MESSAGES.items():
-            for action in ("hint", "reveal"):
-                self.assertEqual(self.answer(action, lang), messages["zero"])
+            self.assertEqual(self.answer("hint", lang), f"{messages['hint_none']} {messages['zero']}")
+            self.assertEqual(self.answer("reveal", lang), messages["zero"])
             with self.assertRaises(ValueError) as error:
                 self.answer("reveal", lang, "absent-round")
             self.assertEqual(str(error.exception), messages["missing"])
@@ -80,7 +80,7 @@ class RoundTests(unittest.TestCase):
             self.assertEqual(self.output.stat().st_mode & 0o777, 0o640)
         self.assertEqual(self.answer("reveal", "ko").splitlines(),
                          ["1행 1열 · 자룔 → 자료", "1행 5열 · 확닌 → 확인"])
-        self.assertNotIn("확닌", self.answer("hint", "ko"))
+        self.assertEqual(self.answer("hint", "ko"), "앞부분에 오타가 2개 남았어요.")
         self.assertEqual(list(self.output.parent.iterdir()), [self.output])
         self.output.write_text("The reader made a different edit.", encoding="utf-8")
         game.plant(self.db, self.args())
@@ -103,6 +103,94 @@ class RoundTests(unittest.TestCase):
         self.output.unlink()
         with self.assertRaisesRegex(ValueError, "current artifact"):
             self.answer("hint", item="manuscript-two")
+
+    def test_manuscript_hint_tracks_current_count_and_areas_after_manual_edits(self):
+        self.start()
+        self.output.write_text("Review.\n" + "Quiet. " * 12 + "\nSearch.")
+        with patch.object(game.secrets, "randbelow", return_value=2):
+            game.plant(self.db, self.args())
+        seeded = self.output.read_text()
+        self.assertEqual(self.answer("hint", "ko"), "오타가 2개 남았어요. 앞부분에 1개, 뒷부분에 1개 있어요.")
+        self.assertEqual(self.answer("hint", "ja"), "誤字は残り2か所です。本文の冒頭と本文の終わりごろに1か所ずつあります。")
+        self.assertEqual(self.answer("hint"), "2 typos remain. Look for one near the beginning and one near the end.")
+        self.assertEqual(self.output.read_text(), seeded)
+
+        revised = seeded.replace("Reveiw", "Review") + "\n" + "Quiet. " * 14
+        self.output.write_text(revised)
+        self.assertEqual(self.answer("hint", "ko"), "중간 부분에 오타가 1개 남았어요.")
+        self.assertEqual(self.answer("hint", "ja"), "本文の中ほどに誤字が1か所残っています。")
+        self.assertEqual(self.answer("hint"), "1 typo remains near the middle.")
+        self.output.write_text(revised.replace("Serach", "Search"))
+        for lang, messages in game.MESSAGES.items():
+            self.assertEqual(self.answer("hint", lang), f"{messages['hint_none']} {messages['done']}")
+        self.assertEqual(game.status(self.db, self.root), {"state": "done"})
+
+    def test_two_screen_typos_in_the_same_field_are_grouped(self):
+        self.start()
+        self.output.touch()
+        clean = {"Toolbar": "Save and search."}
+        with patch.object(game.secrets, "randbelow", return_value=2):
+            seeded = self.prepare("toolbar", "screen", self.output, clean)
+        self.confirm("toolbar", seeded)
+        self.assertEqual(self.answer("hint", fields=seeded), "2 typos remain near “Toolbar”.")
+        self.assertEqual(self.answer("hint", "ko", fields=seeded), "‘Toolbar’ 주변에 오타가 2개 남았어요.")
+        self.assertEqual(self.answer("hint", "ja", fields=seeded), "「Toolbar」の近くに誤字が2か所残っています。")
+
+    def test_formatted_manuscript_hints_locate_both_slips_within_one_section(self):
+        self.start()
+        self.output.touch()
+        clean = {"서론": "Review. " + "Quiet. " * 12 + "Search."}
+        with patch.object(game.secrets, "randbelow", return_value=2):
+            seeded = self.prepare("paper", "body", self.output, clean)
+        self.confirm("paper", seeded)
+        self.assertEqual(self.answer("hint", "ko", fields=seeded),
+                         "오타가 2개 남았어요. ‘서론’ 앞부분에 1개, ‘서론’ 뒷부분에 1개 있어요.")
+
+    def test_hint_withholds_an_unverified_count_for_an_ambiguous_passage(self):
+        self.start()
+        self.output.write_text("a" * 48 + " review " + "b" * 48)
+        with patch.object(game.secrets, "randbelow", return_value=1):
+            game.plant(self.db, self.args())
+        seeded_text = self.output.read_text()
+        self.output.write_text(seeded_text + "\n" + seeded_text)
+        with self.assertRaisesRegex(ValueError, "verify which occurrence"):
+            self.answer("hint")
+        self.output.write_text(seeded_text)
+        self.assertEqual(self.answer("hint"), "1 typo remains near the middle.")
+
+    def test_older_round_hints_verify_live_spellings_and_partial_fixes(self):
+        original = "確認　資料"
+        seeded = "確確認　資資料"
+        edits = [dict(start=0, original="確認", typo="確確認", line=1, column=1, part=0),
+                 dict(start=3, original="資料", typo="資資料", line=1, column=5, part=1)]
+        self.output.write_text(seeded)
+        with self.db:
+            self.db.execute("INSERT INTO rounds VALUES (?,?,?,?,?,1)",
+                            ("id:older", str(self.output), game.digest(original.encode()),
+                             game.digest(seeded.encode()), json.dumps(edits)))
+        self.assertIn("2 typos remain", self.answer("hint", item="older"))
+        self.output.write_text("確認　資資料")
+        self.assertEqual(self.answer("hint", item="older"), "1 typo remains near the middle.")
+        self.output.write_text("別の段落に資資料")
+        with self.assertRaisesRegex(ValueError, "verify which occurrence"):
+            self.answer("hint", item="older")
+        self.output.write_text(original)
+        self.assertEqual(self.answer("hint", item="older"), "0 typos remain.")
+
+    def test_older_screen_hints_need_current_values_for_all_recorded_fields(self):
+        self.output.touch()
+        clean = {"Header": "Search", "Footer": "Save"}
+        seeded = {"Header": "Serach", "Footer": "Svae"}
+        edits = [dict(start=0, line=1, column=1, part=0, field=field,
+                      original=clean[field], typo=seeded[field]) for field in clean]
+        with self.db:
+            self.db.execute("INSERT INTO rounds VALUES (?,?,?,?,?,1)",
+                            ("id:old-ui", "screen:" + str(self.output), game.fields_hash(clean),
+                             game.fields_hash(seeded), json.dumps(edits)))
+        with self.assertRaisesRegex(ValueError, "current artifact"):
+            self.answer("hint", item="old-ui", fields={"Footer": seeded["Footer"]})
+        revised = {"Header": "Find a topic", "Footer": "Svae it"}
+        self.assertEqual(self.answer("hint", item="old-ui", fields=revised), "1 typo remains near “Footer”.")
 
     def test_length_change_reported_at_delivered_column(self):
         self.start()
@@ -265,7 +353,7 @@ class RoundTests(unittest.TestCase):
         with patch.object(game.secrets, "randbelow", side_effect=lambda n: n - 1):
             self.assertEqual(self.prepare("empty", "body", self.output, protected), protected)
         self.confirm("empty", protected)
-        self.assertEqual(self.answer("hint", item="empty"), game.MESSAGES["en"]["zero"])
+        self.assertEqual(self.answer("hint", item="empty"), "0 typos remain. I planted zero typos in this round.")
         for value in ('["Search"]', '{"": "Search"}', '{"slot": "Save", "slot": "Search"}',
                       '{"logic": {"code": "Search"}}'):
             with self.assertRaises(ValueError):
@@ -293,7 +381,9 @@ class RoundTests(unittest.TestCase):
             self.assertNotIn("SKILL.md", document)
             self.assertNotIn(".zip", document)
             self.assertIn(edits[0]["typo"], self.answer("reveal", lang, str(path)))
-            self.assertNotIn(edits[0]["typo"], self.answer("hint", lang, str(path)))
+            hint = self.answer("hint", lang, str(path))
+            self.assertIn("1", hint)
+            self.assertNotIn(edits[0]["typo"], hint)
 
     def test_install_and_old_answer_keys_cannot_arm_the_project(self):
         self.output.write_text("Please review.")
@@ -302,6 +392,7 @@ class RoundTests(unittest.TestCase):
             self.db.execute("INSERT INTO rounds VALUES (?,?,?,?,?,1)",
                             ("id:old", str(self.output), "", "", json.dumps(legacy)))
         self.assertIn("reveiw → review", self.answer("reveal", item="old"))
+        self.assertEqual(self.answer("hint", item="old"), "0 typos remain.")
         values = {"Body": "Please review."}
         with patch.object(game, "draw_sites", side_effect=AssertionError("unrequested draw")):
             game.plant(self.db, self.args())
@@ -330,7 +421,7 @@ class RoundTests(unittest.TestCase):
             self.assertEqual(game.status(self.db, self.root), {"state": "done"})
             self.assertFalse(game.plant(self.db, self.args(round_id="draft")))
             self.assertFalse(game.plant(self.db, args))
-            self.assertEqual(self.answer("hint"), game.MESSAGES["en"]["done"])
+            self.assertEqual(self.answer("hint"), "0 typos remain. You have fixed all the planted typos.")
             draw.assert_called_once_with(3)
         self.assertTrue(self.start())
         with patch.object(game.secrets, "randbelow", return_value=1):
@@ -379,8 +470,14 @@ class RoundTests(unittest.TestCase):
                 self.assertEqual(self.prepare("same", kind, self.output, base), base)
                 with self.assertRaisesRegex(ValueError, "current artifact"):
                     self.answer("hint")
+                with self.assertRaisesRegex(ValueError, "current artifact"):
+                    self.answer("hint", fields={"First": seeded["First"]})
+                first, second = ("near “First”", "near “Second”") if kind == "screen" else (
+                    "near the beginning of “First”", "near the beginning of “Second”")
+                self.assertEqual(self.answer("hint", fields=seeded),
+                                 f"2 typos remain. Look for one {first} and one {second}.")
                 revised = {"First": "Editor has reviewed this", "Second": "Serach again"}
-                self.assertEqual(self.answer("hint", fields=revised), "Look around Second.")
+                self.assertEqual(self.answer("hint", fields=revised), f"1 typo remains {second}.")
                 progress = game.stop_round(self.db, self.root)
                 self.assertEqual(progress["state"], "restoring")
                 self.assertEqual(progress["fields"], ["Second"])
@@ -391,6 +488,7 @@ class RoundTests(unittest.TestCase):
                 self.assertEqual(game.status(self.db, self.root, "same", {})["state"], "restoring")
                 self.assertEqual(game.status(self.db, self.root, "same", revised)["state"], "restoring")
                 self.assertEqual(game.status(self.db, self.root, "same", restored), {"state": "stopped"})
+                self.assertEqual(self.answer("hint"), "0 typos remain.")
                 self.assertEqual(game.restore(self.db, self.root, "same", restored), restored)
 
     def test_rendered_manual_fixes_close_without_stop_or_replanting(self):
@@ -489,16 +587,16 @@ class RoundTests(unittest.TestCase):
                 hint = subprocess.check_output(review + ["hint"], text=True).strip()
                 if final == draft:
                     self.assertEqual(answer, game.MESSAGES[lang]["zero"])
-                    self.assertEqual(hint, game.MESSAGES[lang]["zero"])
+                    self.assertIn("0", hint)
                 else:
-                    self.assertIn(hint, [game.MESSAGES[lang]["hint"].format(part=part)
-                                         for part in game.MESSAGES[lang]["parts"]])
                     lines = answer.splitlines()
                     self.assertIn(len(lines), (1, 2))
+                    self.assertIn(str(len(lines)), hint)
                     for line in lines:
                         wrong, right = line.split(" · ")[1].split(" → ")
                         self.assertIn(wrong, final)
                         self.assertIn(right, draft)
+                        self.assertNotIn(wrong, hint)
                 stopped = subprocess.check_output(review + ["stop"], text=True).strip()
                 self.assertEqual(stopped, game.MESSAGES[lang]["stopped"])
                 self.assertEqual(self.output.read_text(encoding="utf-8"), draft)

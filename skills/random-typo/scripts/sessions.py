@@ -122,9 +122,11 @@ def refresh(db, row, fields=None):
             searchable[field] = visible_prose(fields[field])
         match, ambiguous = locate(fields[field], searchable[field], edit)
         if match:
+            edit.pop("ambiguous", None)
             edit.update(start=match.start(), **location(fields[field], match.start()))
             remaining.append(edit)
         elif ambiguous:
+            edit["ambiguous"] = True
             remaining.append(edit)
     updated = json.dumps(remaining, ensure_ascii=False)
     if updated != row["remaining"]:

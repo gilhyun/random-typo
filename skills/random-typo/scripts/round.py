@@ -45,9 +45,12 @@ PORTABLE_WORDS = {
 MESSAGES = {
     "en": {
         "ready": "Ready for review.", "zero": "I planted zero typos in this round.",
-        "parts": ("the beginning", "the middle", "the end"),
-        "hint": "Look near {part} of the delivered text.",
-        "field_hint": "Look around {field}.",
+        "parts": ("near the beginning", "near the middle", "near the end"),
+        "areas": {"file": "{part}", "screen": "near “{field}”", "body": "{part} of “{field}”"},
+        "hint_none": "0 typos remain.", "hint_one": "1 typo remains {area}.",
+        "hint_both": "2 typos remain {area}.",
+        "hint_split": "2 typos remain. Look for one {first} and one {second}.",
+        "uncertain": "I can’t verify which occurrence belongs to this round.",
         "place": "Line {line}, column {column}",
         "off": "No review is running.", "armed": "Ready for the current or next deliverable.",
         "running": "This review is already running.", "waiting": "The round is waiting for its first deliverable.",
@@ -59,9 +62,12 @@ MESSAGES = {
     },
     "ko": {
         "ready": "검토할 준비가 됐어요.", "zero": "이번에는 오타를 하나도 심지 않았어요.",
-        "parts": ("앞부분", "가운데 부분", "뒷부분"),
-        "hint": "전달한 글의 {part}을 살펴보세요.",
-        "field_hint": "‘{field}’ 주변을 살펴보세요.",
+        "parts": ("앞부분", "중간 부분", "뒷부분"),
+        "areas": {"file": "{part}", "screen": "‘{field}’ 주변", "body": "‘{field}’ {part}"},
+        "hint_none": "남은 오타는 0개예요.", "hint_one": "{area}에 오타가 1개 남았어요.",
+        "hint_both": "{area}에 오타가 2개 남았어요.",
+        "hint_split": "오타가 2개 남았어요. {first}에 1개, {second}에 1개 있어요.",
+        "uncertain": "지금 작업물에서 어느 것이 이 회차에 심은 오타인지 확인하기 어려워요.",
         "place": "{line}행 {column}열",
         "off": "진행 중인 오타 검수가 없어요.", "armed": "오타 검수를 시작했어요.",
         "running": "이미 오타 검수 중이에요.", "waiting": "아직 검수할 작업물을 기다리고 있어요.",
@@ -73,9 +79,12 @@ MESSAGES = {
     },
     "ja": {
         "ready": "見直しの準備ができました。", "zero": "今回は誤字を一つも入れていません。",
-        "parts": ("冒頭付近", "中ほど", "終わりのほう"),
-        "hint": "お渡しした文章の{part}を見てください。",
-        "field_hint": "「{field}」のあたりを見てください。",
+        "parts": ("冒頭", "中ほど", "終わりごろ"),
+        "areas": {"file": "本文の{part}", "screen": "「{field}」の近く", "body": "「{field}」の{part}"},
+        "hint_none": "残りの誤字は0か所です。", "hint_one": "{area}に誤字が1か所残っています。",
+        "hint_both": "{area}に誤字が2か所残っています。",
+        "hint_split": "誤字は残り2か所です。{first}と{second}に1か所ずつあります。",
+        "uncertain": "現在の成果物では、どれがこの回に入れた誤字か特定できません。",
         "place": "{line}行{column}文字目",
         "off": "進行中の誤字チェックはありません。", "armed": "誤字チェックを開始しました。",
         "running": "誤字チェックはすでに進行中です。", "waiting": "チェックする成果物を待っています。",
@@ -373,18 +382,78 @@ def portable_edits(path):
     return sorted(edits, key=lambda edit: edit["start"])
 
 
-def legacy_edits(db, item, path, project, msg):
+def legacy_hint_edits(row, edits, fields, msg):
+    """Older rounds saved offsets but no surrounding text to identify a moved slip."""
+    if not edits:
+        return []
+    kind, path = artifact(row)
+    if not path.is_file():
+        raise ValueError(msg["readback"])
+    if kind == "file":
+        data = path.read_bytes()
+        fields = {None: data.decode("utf-8")}
+        checksum = digest(data)
+    else:
+        if fields is None or any(edit["field"] not in fields for edit in edits):
+            raise ValueError(msg["readback"])
+        checksum = fields_hash(fields)
+    if checksum == row["after_hash"]:
+        return edits
+    if checksum == row["before_hash"]:
+        return []
+
+    occurrences = {}
+    shifts = {}
+    remaining = []
+    for edit in sorted(edits, key=lambda e: e["start"]):
+        field = edit.get("field")
+        text = fields[field]
+        key = field, edit["typo"].casefold()
+        if key not in occurrences:
+            matches = word_pattern(edit["typo"]).finditer(visible_prose(text))
+            occurrences[key] = {match.start() for match in matches}
+        shift = shifts.get(field, 0)
+        offset = edit["start"] + shift
+        if offset in occurrences[key]:
+            occurrences[key].remove(offset)
+            remaining.append(dict(edit, **location(text, offset)))
+            shifts[field] = shift + len(edit["typo"]) - len(edit["original"])
+    if any(occurrences.values()):
+        raise ValueError(msg["uncertain"])
+    return remaining
+
+
+def legacy_edits(db, item, path, project, msg, action, fields):
     row = db.execute("""SELECT * FROM rounds WHERE key NOT LIKE 'session:%'
         AND (key = ? OR target IN (?, ?, ?)) ORDER BY (key = ?) DESC, rowid DESC LIMIT 1""",
         ("id:" + item, path, "screen:" + path, "body:" + path, "id:" + item)).fetchone()
     if row is not None and artifact(row)[1].resolve().is_relative_to(Path(project).expanduser().resolve()):
         if not row["delivered"]:
             raise ValueError(msg["pending"])
-        return json.loads(row["edits"])
+        edits = json.loads(row["edits"])
+        if action == "hint":
+            edits = legacy_hint_edits(row, edits, fields, msg)
+        return artifact(row)[0], edits
     edits = portable_edits(Path(path))
     if edits is None:
         raise ValueError(msg["missing"])
-    return edits
+    return "file", edits
+
+
+def remaining_hint(kind, edits, msg):
+    """Describe the locations of the round's zero, one or two verified slips."""
+    if not edits:
+        return msg["hint_none"]
+    if any(edit.get("ambiguous") for edit in edits):
+        raise ValueError(msg["uncertain"])
+    ordered = sorted(edits, key=lambda edit: (edit.get("field", ""), edit["part"]))
+    areas = [msg["areas"][kind].format(field=edit.get("field"), part=msg["parts"][edit["part"]])
+             for edit in ordered]
+    if len(areas) == 1:
+        return msg["hint_one"].format(area=areas[0])
+    if areas[0] == areas[1]:
+        return msg["hint_both"].format(area=areas[0])
+    return msg["hint_split"].format(first=areas[0], second=areas[1])
 
 
 def recall(db, item, action, msg, project=".", fields=None):
@@ -397,12 +466,12 @@ def recall(db, item, action, msg, project=".", fields=None):
         if not matches:
             if item is None:
                 return msg["off"]
-            edits = legacy_edits(db, item, path, project, msg)
+            kind, edits = legacy_edits(db, item, path, project, msg, action, fields)
         else:
             if row["state"] == "armed":
                 return msg["waiting"]
             if row["state"] == "stopped":
-                return msg["stopped"]
+                return msg["hint_none"] if action == "hint" else msg["stopped"]
             if row["state"] == "restoring":
                 raise ValueError(msg["readback"])
             if not row["delivered"]:
@@ -411,16 +480,16 @@ def recall(db, item, action, msg, project=".", fields=None):
                 raise ValueError(msg["readback"])
             row = refresh(db, row, fields)
             if row["state"] == "done":
-                return msg["zero"] if not json.loads(row["edits"]) else msg["done"]
+                reason = msg["done"] if json.loads(row["edits"]) else msg["zero"]
+                return f"{msg['hint_none']} {reason}" if action == "hint" else reason
             edits = json.loads(row["remaining"])
-            if artifact(row)[0] != "file" and not all(e["field"] in (fields or {}) for e in edits):
+            kind, _ = artifact(row)
+            if kind != "file" and not all(e["field"] in (fields or {}) for e in edits):
                 raise ValueError(msg["readback"])
+    if action == "hint":
+        return remaining_hint(kind, edits, msg)
     if not edits:
         return msg["zero"]
-    if action == "hint":
-        if "field" in edits[0]:
-            return msg["field_hint"].format(field=edits[0]["field"])
-        return msg["hint"].format(part=msg["parts"][edits[0]["part"]])
     lines = []
     for edit in edits:
         place = msg["place"].format(**edit)
@@ -439,7 +508,7 @@ def main():
     controls = review.add_subparsers(required=True)
     controls.add_parser("start", help="Start one round in this project.").set_defaults(command="start")
     controls.add_parser("stop", help="Restore remaining planted typos and end the round.").set_defaults(command="stop")
-    hint = controls.add_parser("hint", help="Locate one remaining typo.")
+    hint = controls.add_parser("hint", help="Count the remaining planted typos and describe their approximate locations.")
     hint.set_defaults(command="hint")
     commands.add_parser("status", help="Read the project's current session and reconcile a plain manuscript.")
     commands.add_parser("check", help="Reconcile current visible values from stdin.").add_argument("id")
