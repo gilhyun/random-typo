@@ -342,7 +342,7 @@ def restore(db, project, round_id, fields):
         if row["state"] == "stopped":
             return fields
         if artifact(row)[0] == "file":
-            raise ValueError("Run stop to restore the manuscript in place.")
+            raise ValueError("Run random-typo stop to restore the manuscript in place.")
         return restored_values(row, fields)
 
 
@@ -435,8 +435,12 @@ def main():
     parser.add_argument("--lang", choices=MESSAGES, default="en")
     parser.add_argument("--project", default=".", help="Root of the project containing the actual deliverable.")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, aliases in (("start", ["스타트", "スタート"]), ("stop", ["종료", "終了"])):
-        commands.add_parser(name, aliases=aliases).set_defaults(command=name)
+    review = commands.add_parser("random-typo", help="Run a review command from the user's project chat.")
+    controls = review.add_subparsers(required=True)
+    controls.add_parser("start", help="Start one round in this project.").set_defaults(command="start")
+    controls.add_parser("stop", help="Restore remaining planted typos and end the round.").set_defaults(command="stop")
+    hint = controls.add_parser("hint", help="Locate one remaining typo.")
+    hint.set_defaults(command="hint")
     commands.add_parser("status", help="Read the project's current session and reconcile a plain manuscript.")
     commands.add_parser("check", help="Reconcile current visible values from stdin.").add_argument("id")
     commands.add_parser("restore", help="Restore planted slips in observed values from stdin.").add_argument("id")
@@ -453,9 +457,7 @@ def main():
     content.add_argument("--id", required=True)
     content.add_argument("--pair", action="append", nargs=2, default=[], metavar=("WORD", "MISSPELLING"))
     commands.add_parser("confirm", help="Verify the actual delivered values from stdin.").add_argument("id")
-    for action, aliases in (("hint", ["힌트", "ヒント"]), ("reveal", [])):
-        command = commands.add_parser(action, aliases=aliases)
-        command.set_defaults(command=action)
+    for command in (hint, commands.add_parser("reveal")):
         command.add_argument("item", nargs="?", help="Defaults to the current project review.")
         command.add_argument("--fields", action="store_true", help="Read freshly observed values from stdin.")
     args = parser.parse_args()

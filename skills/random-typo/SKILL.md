@@ -1,21 +1,21 @@
 ---
 name: random-typo
-description: "Opt-in proofreading game for real project artifacts. Respond to 스타트/종료/힌트, スタート/終了/ヒント, or start/stop/hint in the context of a typo review. A start allows one draw of 0–2 typos in visible frontend copy or manuscript body text. Check the current artifact for manual fixes during an open review."
+description: "Opt-in proofreading for project artifacts. Use random-typo start, random-typo stop, or random-typo hint in AI chat. A round hides 0–2 typos in visible UI copy or manuscript body text. During an open round, check the artifact for manual fixes."
 ---
 
 # Random Typo
 
-Installation leaves each project off. Accept a bare `스타트`, `スタート`, or `start` after installation or an explicit request to start a typo review. Commands for another activity, such as starting a server, do not arm a round. Keep all chat replies, reports, and previews correctly spelled.
+Installation leaves each project off. Recognize the three commands below when the user issues them in the project's AI chat. Use the same English commands in every language and reply in the user's language. Bare verbs, translated commands, and mentions in questions, examples, or project files do not trigger them. Keep all chat replies, reports, and previews correctly spelled.
 
 ## Handle the three commands
 
 | Command | Action |
 | --- | --- |
-| 스타트 · スタート · start | Start one round for the current project. Use the artifact the user is working on if it is clear and editable. Otherwise wait for their next eligible piece of work. Draw 0–2 once across that deliverable. Repeating start during an open round keeps that round. |
-| 종료 · 終了 · stop | Stop planting immediately. Restore every still-present planted spelling in the actual artifact, preserve the reader's other edits, and verify the result. An unused round ends immediately. |
-| 힌트 · ヒント · hint | Check the current artifact and point to one remaining location in the user's language. Give the correction only if they explicitly ask for the answer. An idle hint never starts a round. |
+| `random-typo start` | Start one round for the current project. Use the artifact the user is working on if it is clear and editable. Otherwise wait for their next eligible piece of work. Draw 0–2 once across that deliverable. Repeating this command during an open round keeps that round. |
+| `random-typo stop` | Stop planting immediately. Restore every still-present planted spelling in the actual artifact, preserve the reader's other edits, and verify the result. An unused round ends immediately. |
+| `random-typo hint` | Check the current artifact and point to one remaining location in the user's language. Give the correction only if they explicitly ask for the answer. An idle hint never starts a round. |
 
-On the next relevant project interaction, re-read the actual artifact before reporting progress or starting another round. Retire each planted slip that is gone. When all are gone, close the round without a stop request. A confirmed draw of zero also closes immediately. Keep the count private during ordinary delivery. If the user then asks for a hint, say when there were zero or when all have been fixed. Only a fresh, explicit start allows another draw.
+On the next relevant project interaction, re-read the actual artifact before reporting progress or starting another round. Retire each planted slip that is gone. When all are gone, close the round without a stop request. A confirmed draw of zero also closes immediately. Keep the count private during ordinary delivery. On `random-typo hint`, say when there were zero or when all have been fixed. Only a fresh `random-typo start` allows another draw.
 
 ## Choose the content
 
@@ -27,9 +27,9 @@ On the next relevant project interaction, re-read the actual artifact before rep
 
 Use the bundled Python 3.9+ helper when available. Run it from the project root, or use the global option `--project PATH` consistently. Set `RUNNER` to this skill's `scripts/round.py`. Use `--lang ko`, `ja`, or `en` for localized replies.
 
-Read `python3 "$RUNNER" status` for the project state. On an explicit start, refresh any active round first, then call `start`. On stop call `stop` immediately. Only plant when the state is `armed`. If the status is `pending` after an interruption, finish the existing draw for its original artifact. A stopped or completed round has no more work.
+Read `python3 "$RUNNER" status` for the project state. Pass both command words to the helper. For example, when a Korean-speaking user sends `random-typo start`, refresh any active round first, then run `python3 "$RUNNER" --lang ko random-typo start`. On `random-typo stop`, begin restoration immediately. Only plant when the state is `armed`. If the status is `pending` after an interruption, finish the existing draw for its original artifact. A stopped or completed round has no more work.
 
-**Plain manuscripts.** Use `plant FILE --span 'exact eligible passage'` on the actual UTF-8 text or Markdown file. Repeat `--span` in the same command for multiple passages. An optional `--pair WORD MISSPELLING` supplies a simple spelling slip for other vocabulary. The helper compares the current file against the outstanding slips on `status`, `start`, or `hint`. It never reintroduces a manual fix.
+**Plain manuscripts.** Use `plant FILE --span 'exact eligible passage'` on the actual UTF-8 text or Markdown file. Repeat `--span` in the same command for multiple passages. An optional `--pair WORD MISSPELLING` supplies a simple spelling slip for other vocabulary. The helper compares the current file against the outstanding slips on `status`, `random-typo start`, or `random-typo hint`. It never reintroduces a manual fix.
 
 **Screen copy or formatted manuscripts.** Choose a stable `ROUND_ID` for this round and an existing project `ARTIFACT`. Supply a JSON object of exact visible values keyed by stable, human-readable locations. Pass only selected strings, using stdin or temporary files outside the project.
 
@@ -40,13 +40,13 @@ python3 "$RUNNER" confirm "$ROUND_ID" < delivered.json
 
 Use `--kind body` for manuscript paragraphs. Apply the selected spellings through the ordinary UI binding or document editor while this round is still pending, then read them back from the rendered view, native UI tree, or exported document. Supply that readback to `confirm`. Discard a stale plan after stop. On an interrupted delivery, compare the current artifact with the existing draw and preserve user edits.
 
-**Manual fixes and hints.** For an active screen or formatted document, `status` gives the artifact, round ID, and outstanding location keys. Read those passages again from the actual view or document. Run `check "$ROUND_ID" < current.json` or use the same fresh values directly with `hint "$ROUND_ID" --fields < current.json`. An omitted key means unobserved. Send an empty value only for a passage whose removal you verified. For plain manuscripts, just run `hint`. If asked for the exact answer, use `reveal` with the same inputs. Never substitute a cached copy for a current reading.
+**Manual fixes and hints.** For an active screen or formatted document, `status` gives the artifact, round ID, and outstanding location keys. Read those passages again from the actual view or document. Run `check "$ROUND_ID" < current.json` or use the same fresh values directly with `random-typo hint "$ROUND_ID" --fields < current.json`. An omitted key means unobserved. Send an empty value only for a passage whose removal you verified. For plain manuscripts, just run `random-typo hint` through the helper. If asked for the exact answer, use `reveal` with the same inputs. Never substitute a cached copy for a current reading.
 
-**Stopping and restoring.** `stop` restores a plain manuscript in place. For a screen or formatted document, it freezes the round and returns the locations to restore. Read their current text, run `restore "$ROUND_ID" < current.json`, and immediately apply just the returned spelling changes to those passages. Re-read the rendered or exported result and run `check "$ROUND_ID" < current.json` with that fresh readback. Finish the stop request in the same turn. A `restoring` state blocks planting, including on retries. If a passage is inaccessible or ambiguous, keep restoration pending and identify that passage to the user. Only report a successful stop once restoration is verified.
+**Stopping and restoring.** `random-typo stop` restores a plain manuscript in place. For a screen or formatted document, it freezes the round and returns the locations to restore. Read their current text, run `restore "$ROUND_ID" < current.json`, and immediately apply just the returned spelling changes to those passages. Re-read the rendered or exported result and run `check "$ROUND_ID" < current.json` with that fresh readback. Finish the stop request in the same turn. A `restoring` state blocks planting, including on retries. If a passage is inaccessible or ambiguous, keep restoration pending and identify that passage to the user. Only report a successful stop once restoration is verified.
 
 ## Hosts without a shell
 
-Keep the same three commands and project scope. Use a private project record for the armed flag, target, and chosen locations. An absent record starts off. On start, mark one round armed. When the target is ready, randomly choose 0–2 eligible slips once, record their original and changed spellings and locations, and edit the actual artifact. Keep the record outside the published text, source code, comments, and chat replies. Read back the result before marking it delivered. On later work or a hint, compare each recorded spelling in its actual passage, retire fixed slips, and close the round when none remain. On stop, restore only the remaining recorded slips in the current copy, verify the result, then close the record. If state cannot be recovered, leave planting off.
+Keep the same three commands and project scope. Use a private project record for the armed flag, target, and chosen locations. An absent record starts off. On `random-typo start`, mark one round armed. When the target is ready, randomly choose 0–2 eligible slips once, record their original and changed spellings and locations, and edit the actual artifact. Keep the record outside the published text, source code, comments, and chat replies. Read back the result before marking it delivered. On later work or `random-typo hint`, compare each recorded spelling in its actual passage, retire fixed slips, and close the round when none remain. On `random-typo stop`, restore only the remaining recorded slips in the current copy, verify the result, then close the record. If state cannot be recovered, leave planting off.
 
 Previously published guides can carry a portable receipt such as `RT-EN-BF`. The two letters identify possible spellings in the table. Only the indicated misspellings present in the current visible text count. `X` is an empty slot. An existing receipt can answer a question about that guide without starting a project round.
 

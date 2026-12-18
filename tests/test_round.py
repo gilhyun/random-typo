@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -287,6 +288,8 @@ class RoundTests(unittest.TestCase):
             start = edits[0]["start"]
             self.assertEqual(document[start:start + len(edits[0]["typo"])], edits[0]["typo"])
             self.assertIn("npx skills add gilhyun/random-typo\n", document)
+            self.assertEqual(re.findall(r"^- `([^`]+)`", document, re.MULTILINE),
+                             ["random-typo start", "random-typo stop", "random-typo hint"])
             self.assertNotIn("SKILL.md", document)
             self.assertNotIn(".zip", document)
             self.assertIn(edits[0]["typo"], self.answer("reveal", lang, str(path)))
@@ -452,33 +455,52 @@ class RoundTests(unittest.TestCase):
         self.assertEqual(other.read_text(), "Reveiw.")
         self.assertTrue(self.output.is_symlink())
 
+    def test_review_controls_require_the_skill_name(self):
+        base = [sys.executable, str(RUNNER), "--project", str(self.root)]
+        for words in (["start"], ["스타트"], ["スタート"], ["random-type", "start"],
+                      ["random-typo", "스타트"], ["random-typo", "start", "server"]):
+            with self.subTest(words=words):
+                result = subprocess.run(base + words, capture_output=True)
+                self.assertEqual(result.returncode, 2)
+        self.assertEqual(game.status(self.db, self.root), {"state": "off"})
+        self.start()
+        for word in ("stop", "종료", "終了", "hint", "힌트", "ヒント"):
+            with self.subTest(word=word):
+                result = subprocess.run(base + [word], capture_output=True)
+                self.assertEqual(result.returncode, 2)
+        self.assertEqual(game.status(self.db, self.root), {"state": "armed"})
+
     def test_installed_cli_in_all_three_languages(self):
-        for lang, draft, commands in [("ko", "안내를 확인해요.", ("스타트", "종료", "힌트")),
-                                      ("ja", "資料を確認します。", ("スタート", "終了", "ヒント")),
-                                      ("en", "Please review the document.", ("start", "stop", "hint"))]:
+        for lang, draft in [("ko", "안내를 확인해요."), ("ja", "資料を確認します。"),
+                            ("en", "Please review the document.")]:
             with self.subTest(lang=lang):
                 self.output.write_text(draft, encoding="utf-8")
                 base = [sys.executable, str(RUNNER), "--project", str(self.root), "--lang", lang]
-                start, stop, hint = commands
+                review = base + ["random-typo"]
                 subprocess.run(base + ["plant", str(self.output), "--all-prose"], check=True)
                 self.assertEqual(self.output.read_text(encoding="utf-8"), draft)
-                subprocess.check_output(base + [start])
+                started = subprocess.check_output(review + ["start"], text=True).strip()
+                self.assertEqual(started, game.MESSAGES[lang]["armed"])
                 ready = subprocess.check_output(base + ["plant", str(self.output), "--all-prose",
                                                         "--id", lang], text=True).strip()
                 self.assertEqual(ready, game.MESSAGES[lang]["ready"])
                 answer = subprocess.check_output(base + ["reveal", lang], text=True).strip()
                 final = self.output.read_text(encoding="utf-8")
-                self.assertNotIn(" → ", subprocess.check_output(base + [hint], text=True))
+                hint = subprocess.check_output(review + ["hint"], text=True).strip()
                 if final == draft:
                     self.assertEqual(answer, game.MESSAGES[lang]["zero"])
+                    self.assertEqual(hint, game.MESSAGES[lang]["zero"])
                 else:
+                    self.assertIn(hint, [game.MESSAGES[lang]["hint"].format(part=part)
+                                         for part in game.MESSAGES[lang]["parts"]])
                     lines = answer.splitlines()
                     self.assertIn(len(lines), (1, 2))
                     for line in lines:
                         wrong, right = line.split(" · ")[1].split(" → ")
                         self.assertIn(wrong, final)
                         self.assertIn(right, draft)
-                subprocess.check_output(base + [stop])
+                stopped = subprocess.check_output(review + ["stop"], text=True).strip()
+                self.assertEqual(stopped, game.MESSAGES[lang]["stopped"])
                 self.assertEqual(self.output.read_text(encoding="utf-8"), draft)
 
 

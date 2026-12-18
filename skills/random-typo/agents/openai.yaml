@@ -1,5 +1,5 @@
 interface:
   display_name: "Random Typo"
-  short_description: "오타 검수 · 誤字チェック · Start, stop or get a typo hint"
+  short_description: "오타 검수 · 誤字チェック · Start a review with random-typo start"
 policy:
   allow_implicit_invocation: true
