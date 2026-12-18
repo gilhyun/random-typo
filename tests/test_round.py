@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -36,10 +37,20 @@ class RoundTests(unittest.TestCase):
         return argparse.Namespace(file=str(self.output), project=str(self.root), id=round_id, all_prose=not spans,
                                   span=spans, pair=pairs)
 
-    def answer(self, action, lang="en", item=None):
-        return game.recall(self.db, item or str(self.output), action, game.MESSAGES[lang])
+    def start(self):
+        return game.start_round(self.db, self.root)
+
+    def answer(self, action, lang="en", item=None, fields=None):
+        return game.recall(self.db, item, action, game.MESSAGES[lang], self.root, fields)
+
+    def prepare(self, round_id, kind, path, fields):
+        return game.prepare(self.db, round_id, kind, path, fields, [], self.root)
+
+    def confirm(self, round_id, fields):
+        game.confirm(self.db, round_id, fields, self.root)
 
     def test_zero_is_recorded_and_never_rerolled(self):
+        self.start()
         original = b"Please review the document.\r\n"
         self.output.write_bytes(original)
         before = self.output.stat().st_mtime_ns
@@ -57,6 +68,7 @@ class RoundTests(unittest.TestCase):
             self.assertEqual(str(error.exception), messages["missing"])
 
     def test_two_in_real_text_protected_ranges_and_locations(self):
+        self.start()
         original = "\ufeff자료를 확인해요.\r\n\r\n`review` 12:30 https://example.org/review\r\n"
         self.output.write_bytes(original.encode())
         self.output.chmod(0o640)
@@ -66,29 +78,33 @@ class RoundTests(unittest.TestCase):
         if os.name == "posix":
             self.assertEqual(self.output.stat().st_mode & 0o777, 0o640)
         self.assertEqual(self.answer("reveal", "ko").splitlines(),
-                         ["전달 당시 1행 1열 · 자룔 → 자료", "전달 당시 1행 5열 · 확닌 → 확인"])
+                         ["1행 1열 · 자룔 → 자료", "1행 5열 · 확닌 → 확인"])
         self.assertNotIn("확닌", self.answer("hint", "ko"))
         self.assertEqual(list(self.output.parent.iterdir()), [self.output])
         self.output.write_text("The reader made a different edit.", encoding="utf-8")
         game.plant(self.db, self.args())
-        self.assertIn("확닌 → 확인", self.answer("reveal", "ko"))
+        self.assertEqual(self.answer("reveal", "ko"), game.MESSAGES["ko"]["done"])
         self.assertEqual(self.output.read_text(encoding="utf-8"), "The reader made a different edit.")
 
-    def test_named_manuscripts_recall_the_original_after_source_disappears(self):
+    def test_new_round_needs_a_fresh_start_and_missing_source_is_unverified(self):
+        self.start()
         self.output.write_bytes("Review.\rふりかえり。".encode())
         with patch.object(game.secrets, "randbelow", return_value=2):
             game.plant(self.db, self.args(pairs=[("ふりかえり", "ふりかりえ")], round_id="manuscript-one"))
         self.assertEqual(self.output.read_bytes(), "Reveiw.\rふりかりえ。".encode())
         self.assertIn("2行1文字目 · ふりかりえ → ふりかえり", self.answer("reveal", "ja"))
         self.output.write_text("Please read along.", encoding="utf-8")
+        self.assertTrue(self.start())
         with patch.object(game.secrets, "randbelow", return_value=1) as draw:
             game.plant(self.db, self.args(round_id="manuscript-two"))
         draw.assert_called_once_with(2)
         self.assertIn("Plaese → Please", self.answer("reveal"))
         self.output.unlink()
-        self.assertIn("Reveiw → Review", self.answer("reveal", item="manuscript-one"))
+        with self.assertRaisesRegex(ValueError, "current artifact"):
+            self.answer("hint", item="manuscript-two")
 
     def test_length_change_reported_at_delivered_column(self):
+        self.start()
         self.output.write_text("確認 資料", encoding="utf-8")
         with patch.object(game.secrets, "randbelow", return_value=2):
             game.plant(self.db, self.args())
@@ -98,6 +114,8 @@ class RoundTests(unittest.TestCase):
     def test_interrupted_draw_recovers_without_a_second_draw(self):
         for already_written in (False, True):
             with self.subTest(already_written=already_written):
+                game.stop_round(self.db, self.root)
+                self.start()
                 self.output.write_text("Review.", encoding="utf-8")
                 args = self.args(round_id="interrupted-" + str(already_written))
                 replace = game.replace_file
@@ -118,6 +136,7 @@ class RoundTests(unittest.TestCase):
                 self.assertIn("Reveiw → Review", self.answer("reveal", item=args.id))
 
     def test_concurrent_requests_share_one_draw(self):
+        self.start()
         self.output.write_text("Please review the document.", encoding="utf-8")
 
         def start(_):
@@ -145,6 +164,7 @@ class RoundTests(unittest.TestCase):
                 game.candidates(text, spans, False, pairs)
 
     def test_sources_and_comment_only_deliverables_are_untouched(self):
+        self.start()
         for name in ("app.py", "main.swift", "app.tsx", "data.json", "README.mdx", "Makefile", "page.html"):
             with self.subTest(name=name):
                 path = self.output.with_name(name)
@@ -157,7 +177,7 @@ class RoundTests(unittest.TestCase):
                     game.plant(self.db, args)
                 self.assertEqual(path.read_bytes(), original)
                 self.assertEqual(path.stat().st_mtime_ns, before)
-                self.assertEqual(self.answer("reveal", item=str(path)), game.MESSAGES["en"]["zero"])
+                self.assertEqual(game.status(self.db, self.root)["state"], "armed")
         comment = "<!-- Please review. -->\n// 資料 確認\n# 자료를 확인\n"
         self.output.write_text(comment, encoding="utf-8")
         with patch.object(game.secrets, "randbelow", side_effect=lambda n: n - 1):
@@ -166,6 +186,7 @@ class RoundTests(unittest.TestCase):
         self.assertEqual(self.answer("reveal", "ko"), game.MESSAGES["ko"]["zero"])
 
     def test_only_visible_body_is_eligible_in_mixed_markdown(self):
+        self.start()
         content = ("---\ntitle: review\n---\n"
                    "Keep `review` and ``a `review` example`` here.\n"
                    "~~~python\n# 자료를 확인\nprint('review')\n~~~\n"
@@ -195,6 +216,7 @@ class RoundTests(unittest.TestCase):
                 self.assertEqual(game.candidates(text, ["Review"], False, [("Review", "Reveiw")]), [])
 
     def test_screen_copy_is_bound_to_a_project_artifact_and_confirmed(self):
+        self.start()
         template = ('<!-- Search -->\n<button data-testid="search">{}</button>'
                     '<p id="status">{}</p><span hidden>Save</span>'
                     '<script>const key = "Search"; // Save\n</script>')
@@ -202,30 +224,31 @@ class RoundTests(unittest.TestCase):
         original = {"Toolbar / action": "Search", "Saved state": "Save"}
         page.write_text(template.format(*original.values()), encoding="utf-8")
         with patch.object(game.secrets, "randbelow", side_effect=lambda n: n - 1) as draw:
-            expected = game.prepare(self.db, "home", "screen", page, original, [])
+            expected = self.prepare("home", "screen", page, original)
             self.assertEqual(expected, {"Toolbar / action": "Serach", "Saved state": "Svae"})
-            self.assertEqual(game.prepare(self.db, "home", "screen", page, original, []), expected)
+            self.assertEqual(self.prepare("home", "screen", page, original), expected)
             draw.assert_called_once_with(3)
         with self.assertRaises(ValueError):
             self.answer("reveal", item=str(page))
         with self.assertRaises(ValueError):
-            game.confirm(self.db, "home", original)
+            self.confirm("home", original)
         page.write_text(template.format(*expected.values()), encoding="utf-8")
         html = page.read_text(encoding="utf-8")
         actual = {"Toolbar / action": html.split('<button data-testid="search">')[1].split('</button>')[0],
                   "Saved state": html.split('<p id="status">')[1].split('</p>')[0]}
-        game.confirm(self.db, "home", actual)
-        game.confirm(self.db, "home", actual)
-        self.assertIn("Saved state", self.answer("reveal", item=str(page)))
-        self.assertNotIn(" → ", self.answer("hint", item="home"))
+        self.confirm("home", actual)
+        self.confirm("home", actual)
+        self.assertIn("Saved state", self.answer("reveal", item=str(page), fields=actual))
+        self.assertNotIn(" → ", self.answer("hint", item="home", fields=actual))
         self.assertEqual(html.replace("Serach", "Search").replace("Svae", "Save"),
                          template.format(*original.values()))
         other = self.output.with_name("other.html")
         other.touch()
         with self.assertRaises(ValueError):
-            game.prepare(self.db, "home", "screen", other, original, [])
+            self.prepare("home", "screen", other, original)
 
     def test_manuscript_only_changes_body_words(self):
+        self.start()
         paragraph = "The review covers $review$ and [@review] in this document."
         draft = "# Review\n\n" + paragraph + "\n\n## References\nReview, 2025.\n"
         self.output.write_text(draft, encoding="utf-8")
@@ -235,11 +258,12 @@ class RoundTests(unittest.TestCase):
             paragraph, "The reveiw covers $review$ and [@review] in this documetn."))
 
     def test_content_only_and_project_boundary(self):
+        self.start()
         protected = {"English UI": "{review}", "Spanish UI": "`document`"}
         self.output.write_text("Existing document.", encoding="utf-8")
         with patch.object(game.secrets, "randbelow", side_effect=lambda n: n - 1):
-            self.assertEqual(game.prepare(self.db, "empty", "body", self.output, protected, []), protected)
-        game.confirm(self.db, "empty", protected)
+            self.assertEqual(self.prepare("empty", "body", self.output, protected), protected)
+        self.confirm("empty", protected)
         self.assertEqual(self.answer("hint", item="empty"), game.MESSAGES["en"]["zero"])
         for value in ('["Search"]', '{"": "Search"}', '{"slot": "Save", "slot": "Search"}',
                       '{"logic": {"code": "Search"}}'):
@@ -263,20 +287,188 @@ class RoundTests(unittest.TestCase):
             start = edits[0]["start"]
             self.assertEqual(document[start:start + len(edits[0]["typo"])], edits[0]["typo"])
             self.assertIn("npx skills add gilhyun/random-typo\n", document)
+            self.assertNotIn("SKILL.md", document)
+            self.assertNotIn(".zip", document)
             self.assertIn(edits[0]["typo"], self.answer("reveal", lang, str(path)))
             self.assertNotIn(edits[0]["typo"], self.answer("hint", lang, str(path)))
 
+    def test_install_and_old_answer_keys_cannot_arm_the_project(self):
+        self.output.write_text("Please review.")
+        legacy = [dict(start=7, line=1, column=8, part=1, original="review", typo="reveiw")]
+        with self.db:
+            self.db.execute("INSERT INTO rounds VALUES (?,?,?,?,?,1)",
+                            ("id:old", str(self.output), "", "", json.dumps(legacy)))
+        self.assertIn("reveiw → review", self.answer("reveal", item="old"))
+        values = {"Body": "Please review."}
+        with patch.object(game, "draw_sites", side_effect=AssertionError("unrequested draw")):
+            game.plant(self.db, self.args())
+            self.assertEqual(self.prepare("new", "body", self.output, values), values)
+            self.assertEqual(self.answer("hint"), game.MESSAGES["en"]["off"])
+            game.stop_round(self.db, self.root)
+        self.assertEqual(game.status(self.db, self.root), {"state": "off"})
+        self.assertEqual(self.output.read_text(), "Please review.")
+
+    def test_one_draw_per_start_and_manual_fixes_end_the_round(self):
+        self.output.write_text("Please review.")
+        self.assertTrue(self.start())
+        self.assertFalse(self.start())
+        with patch.object(game.secrets, "randbelow", return_value=2) as draw:
+            game.plant(self.db, self.args(round_id="draft"))
+            other = self.output.with_name("other.txt")
+            other.write_text("Please review.")
+            args = self.args(round_id="another")
+            args.file = str(other)
+            self.assertFalse(game.plant(self.db, args))
+            self.assertEqual(other.read_text(), "Please review.")
+            self.assertFalse(self.start())
+            self.output.write_text("A new line.\nPlease reveiw.")
+            self.assertEqual(self.answer("reveal"), "Line 2, column 8 · reveiw → review")
+            self.output.write_text("A new line.\nPlease review.")
+            self.assertEqual(game.status(self.db, self.root), {"state": "done"})
+            self.assertFalse(game.plant(self.db, self.args(round_id="draft")))
+            self.assertFalse(game.plant(self.db, args))
+            self.assertEqual(self.answer("hint"), game.MESSAGES["en"]["done"])
+            draw.assert_called_once_with(3)
+        self.assertTrue(self.start())
+        with patch.object(game.secrets, "randbelow", return_value=1):
+            game.plant(self.db, self.args(round_id="draft"))
+        self.assertEqual(game.status(self.db, self.root)["state"], "active")
+
+    def test_stop_restores_only_remaining_planted_spelling(self):
+        protected = "`review` <!-- reveiw -->\r\n"
+        original = "\ufeffPlease review.\r\n" + protected
+        self.output.write_bytes(original.encode())
+        self.output.chmod(0o640)
+        self.start()
+        with patch.object(game.secrets, "randbelow", return_value=2):
+            game.plant(self.db, self.args())
+        edited = "Please reveiw carefully.\r\n" + protected + "My own mesage stays here.\r\n"
+        self.output.write_bytes(edited.encode())
+        self.assertEqual(game.stop_round(self.db, self.root), {"state": "stopped"})
+        self.assertEqual(self.output.read_bytes(), edited.replace("Please reveiw", "Please review").encode())
+        self.assertEqual(self.output.stat().st_mode & 0o777, 0o640)
+        before = self.output.stat().st_mtime_ns
+        game.stop_round(self.db, self.root)
+        self.assertFalse(game.plant(self.db, self.args()))
+        self.assertEqual(self.output.stat().st_mtime_ns, before)
+
+    def test_preexisting_and_new_unrelated_misspellings_are_preserved(self):
+        self.assertEqual(game.candidates("We reveiw and review.", [], True, []), [])
+        text = "Our editor will review the text today."
+        self.output.write_text(text)
+        self.start()
+        with patch.object(game.secrets, "randbelow", return_value=1):
+            game.plant(self.db, self.args())
+        revised = text + "\nAn unrelated reveiw appeared here."
+        self.output.write_text(revised)
+        game.stop_round(self.db, self.root)
+        self.assertEqual(self.output.read_text(), revised)
+
+    def test_rendered_and_formatted_rounds_restore_only_live_passages(self):
+        for kind in ("screen", "body"):
+            with self.subTest(kind=kind):
+                self.output.touch()
+                self.start()
+                base = {"First": "Review", "Second": "Search"}
+                with patch.object(game.secrets, "randbelow", return_value=2):
+                    seeded = self.prepare("same", kind, self.output, base)
+                self.confirm("same", seeded)
+                self.assertEqual(self.prepare("same", kind, self.output, base), base)
+                with self.assertRaisesRegex(ValueError, "current artifact"):
+                    self.answer("hint")
+                revised = {"First": "Editor has reviewed this", "Second": "Serach again"}
+                self.assertEqual(self.answer("hint", fields=revised), "Look around Second.")
+                progress = game.stop_round(self.db, self.root)
+                self.assertEqual(progress["state"], "restoring")
+                self.assertEqual(progress["fields"], ["Second"])
+                self.assertFalse(self.start())
+                self.assertEqual(self.prepare("different", kind, self.output, base), base)
+                restored = game.restore(self.db, self.root, "same", revised)
+                self.assertEqual(restored, {"First": revised["First"], "Second": "Search again"})
+                self.assertEqual(game.status(self.db, self.root, "same", {})["state"], "restoring")
+                self.assertEqual(game.status(self.db, self.root, "same", revised)["state"], "restoring")
+                self.assertEqual(game.status(self.db, self.root, "same", restored), {"state": "stopped"})
+                self.assertEqual(game.restore(self.db, self.root, "same", restored), restored)
+
+    def test_rendered_manual_fixes_close_without_stop_or_replanting(self):
+        self.output.touch()
+        self.start()
+        base = {"Title": "Search", "Action": "Save"}
+        with patch.object(game.secrets, "randbelow", return_value=2) as draw:
+            seeded = self.prepare("page", "screen", self.output, base)
+            self.confirm("page", seeded)
+            pending = game.status(self.db, self.root, "page", {"Title": "Find"})
+            self.assertEqual(pending["fields"], ["Action"])
+            self.assertEqual(game.status(self.db, self.root, "page", {"Action": ""}), {"state": "done"})
+            self.assertEqual(self.prepare("page", "screen", self.output, base), base)
+            draw.assert_called_once()
+
+    def test_project_isolation_and_stop_before_or_during_delivery(self):
+        other_project = self.root / "other"
+        other_project.mkdir()
+        self.output.write_text("Please review.")
+        self.start()
+        self.assertEqual(game.status(self.db, other_project), {"state": "off"})
+        self.assertEqual(game.stop_round(self.db, self.root), {"state": "stopped"})
+        self.assertFalse(game.plant(self.db, self.args()))
+        self.start()
+        base = {"Label": "Search"}
+        with patch.object(game.secrets, "randbelow", return_value=1):
+            plan = self.prepare("page", "screen", self.output, base)
+        self.assertEqual(game.stop_round(self.db, self.root)["state"], "restoring")
+        with self.assertRaises(ValueError):
+            self.confirm("page", plan)
+        self.assertEqual(game.restore(self.db, self.root, "page", plan), base)
+        self.assertEqual(game.status(self.db, self.root, "page", base), {"state": "stopped"})
+        self.assertEqual(self.prepare("page", "screen", self.output, base), base)
+
+    def test_stop_recovers_an_interrupted_write_and_preserves_user_edits(self):
+        self.output.write_text("Please review.")
+        self.start()
+        replace = game.replace_file
+
+        def interrupt_after_write(*args):
+            replace(*args)
+            raise OSError("interrupted")
+
+        with patch.object(game.secrets, "randbelow", return_value=2):
+            with patch.object(game, "replace_file", side_effect=interrupt_after_write), self.assertRaises(OSError):
+                game.plant(self.db, self.args())
+        self.output.write_text("Please reveiw the final version.")
+        self.assertEqual(game.stop_round(self.db, self.root), {"state": "stopped"})
+        self.assertEqual(self.output.read_text(), "Please review the final version.")
+        self.assertFalse(game.plant(self.db, self.args()))
+
+    def test_replaced_artifact_cannot_redirect_restoration(self):
+        self.output.write_text("Review.")
+        self.start()
+        with patch.object(game.secrets, "randbelow", return_value=1):
+            game.plant(self.db, self.args())
+        other = self.output.with_name("another.txt")
+        other.write_text("Reveiw.")
+        self.output.unlink()
+        self.output.symlink_to(other)
+        self.assertEqual(game.stop_round(self.db, self.root)["state"], "restoring")
+        self.assertEqual(other.read_text(), "Reveiw.")
+        self.assertTrue(self.output.is_symlink())
+
     def test_installed_cli_in_all_three_languages(self):
-        for lang, draft in [("ko", "안내를 확인해요."), ("ja", "資料を確認します。"),
-                            ("en", "Please review the document.")]:
+        for lang, draft, commands in [("ko", "안내를 확인해요.", ("스타트", "종료", "힌트")),
+                                      ("ja", "資料を確認します。", ("スタート", "終了", "ヒント")),
+                                      ("en", "Please review the document.", ("start", "stop", "hint"))]:
             with self.subTest(lang=lang):
                 self.output.write_text(draft, encoding="utf-8")
                 base = [sys.executable, str(RUNNER), "--project", str(self.root), "--lang", lang]
+                start, stop, hint = commands
+                subprocess.run(base + ["plant", str(self.output), "--all-prose"], check=True)
+                self.assertEqual(self.output.read_text(encoding="utf-8"), draft)
+                subprocess.check_output(base + [start])
                 ready = subprocess.check_output(base + ["plant", str(self.output), "--all-prose",
                                                         "--id", lang], text=True).strip()
                 self.assertEqual(ready, game.MESSAGES[lang]["ready"])
                 answer = subprocess.check_output(base + ["reveal", lang], text=True).strip()
                 final = self.output.read_text(encoding="utf-8")
+                self.assertNotIn(" → ", subprocess.check_output(base + [hint], text=True))
                 if final == draft:
                     self.assertEqual(answer, game.MESSAGES[lang]["zero"])
                 else:
@@ -286,6 +478,8 @@ class RoundTests(unittest.TestCase):
                         wrong, right = line.split(" · ")[1].split(" → ")
                         self.assertIn(wrong, final)
                         self.assertIn(right, draft)
+                subprocess.check_output(base + [stop])
+                self.assertEqual(self.output.read_text(encoding="utf-8"), draft)
 
 
 if __name__ == "__main__":

@@ -1,44 +1,54 @@
 ---
 name: random-typo
-description: "Automatically apply when creating or changing text people see on a project’s frontend, or writing the body of an article, paper, or other manuscript. Plant 0–2 spelling slips across the deliverable and recall them on request. 화면 문구·원고 본문에 자동 적용. 画面の文言や原稿の本文に自動適用。"
+description: "Opt-in proofreading game for real project artifacts. Respond to 스타트/종료/힌트, スタート/終了/ヒント, or start/stop/hint in the context of a typo review. A start allows one draw of 0–2 typos in visible frontend copy or manuscript body text. Check the current artifact for manual fixes during an open review."
 ---
 
 # Random Typo
 
-Installation enables this behavior during ordinary project work. Apply it when the task creates or revises eligible content. The user does not need to name the skill or start a separate exercise. An explicit request for error-free text, proofreading, or a fix takes precedence.
+Installation leaves each project off. Accept a bare `스타트`, `スタート`, or `start` after installation or an explicit request to start a typo review. Commands for another activity, such as starting a server, do not arm a round. Keep all chat replies, reports, and previews correctly spelled.
 
-## Choose the actual content
+## Handle the three commands
 
-- **Frontend work:** Only the new or revised words a person can see in the interface, such as a button label, heading, notification, or empty state. Trace localized strings to the component that displays them. Preserve program logic, comments, identifiers, translation keys, placeholders, accessibility-only metadata, logs, tests, and hidden elements. A layout-only or backend task has no eligible text.
-- **Writing:** Only new or revised prose in a project-owned manuscript file, editor document, or canvas. Preserve the author's original wording outside the requested edits, quotations, citations, references, formulas, numbers, units, data, and proper names.
-- Never plant a typo in an assistant reply, including a preview of the manuscript, an explanation, or a progress report. If the host can only send chat messages and cannot edit a project artifact, skip planting. Do not scan unrelated documents or code for places to add errors. Work across the current deliverable once, with a total budget of 0–2. Preserve earlier choices on retries, revisions, and re-renders.
+| Command | Action |
+| --- | --- |
+| 스타트 · スタート · start | Start one round for the current project. Use the artifact the user is working on if it is clear and editable. Otherwise wait for their next eligible piece of work. Draw 0–2 once across that deliverable. Repeating start during an open round keeps that round. |
+| 종료 · 終了 · stop | Stop planting immediately. Restore every still-present planted spelling in the actual artifact, preserve the reader's other edits, and verify the result. An unused round ends immediately. |
+| 힌트 · ヒント · hint | Check the current artifact and point to one remaining location in the user's language. Give the correction only if they explicitly ask for the answer. An idle hint never starts a round. |
 
-## Apply during authoring
+On the next relevant project interaction, re-read the actual artifact before reporting progress or starting another round. Retire each planted slip that is gone. When all are gone, close the round without a stop request. A confirmed draw of zero also closes immediately. Keep the count private during ordinary delivery. If the user then asks for a hint, say when there were zero or when all have been fixed. Only a fresh, explicit start allows another draw.
 
-Use the bundled Python 3.9+ helper when available. Run it from the project root or supply the global option `--project PATH`. Set `RUNNER` to this skill's `scripts/round.py`, `ARTIFACT` to the actual component or manuscript in that project, and `ROUND_ID` to a stable, project-qualified ID for this deliverable. Select `--lang ko`, `ja`, or `en` for feedback.
+## Choose the content
 
-For a UI or formatted manuscript, collect **only eligible text values** in a temporary JSON object. Each key is a unique human-readable location such as a screen and component or a section and paragraph. Each value is the exact visible string. Leave source files, translation dictionaries, and document markup out of this input. Use temporary files outside the project or pass the object through standard input.
+- For a frontend, use only words that actually appear on the user's screen. Trace labels and localized values to their rendered components. Preserve code, comments, markup, keys, placeholders, logs, tests, and hidden or accessibility-only text.
+- For a paper, article, or other manuscript, use only the body of the actual project document. Preserve quotations, citations, references, formulas, names, numbers, and author text outside the selected passage.
+- A hint, fix, proofread, rebuild, or unrelated task never plants additional slips. If a host cannot edit or verify the requested artifact, leave the round waiting. Never seed chat or a copy instead.
+
+## Run a round
+
+Use the bundled Python 3.9+ helper when available. Run it from the project root, or use the global option `--project PATH` consistently. Set `RUNNER` to this skill's `scripts/round.py`. Use `--lang ko`, `ja`, or `en` for localized replies.
+
+Read `python3 "$RUNNER" status` for the project state. On an explicit start, refresh any active round first, then call `start`. On stop call `stop` immediately. Only plant when the state is `armed`. If the status is `pending` after an interruption, finish the existing draw for its original artifact. A stopped or completed round has no more work.
+
+**Plain manuscripts.** Use `plant FILE --span 'exact eligible passage'` on the actual UTF-8 text or Markdown file. Repeat `--span` in the same command for multiple passages. An optional `--pair WORD MISSPELLING` supplies a simple spelling slip for other vocabulary. The helper compares the current file against the outstanding slips on `status`, `start`, or `hint`. It never reintroduces a manual fix.
+
+**Screen copy or formatted manuscripts.** Choose a stable `ROUND_ID` for this round and an existing project `ARTIFACT`. Supply a JSON object of exact visible values keyed by stable, human-readable locations. Pass only selected strings, using stdin or temporary files outside the project.
 
 ```sh
 python3 "$RUNNER" prepare --kind screen --artifact "$ARTIFACT" --id "$ROUND_ID" < visible.json > selected.json
 python3 "$RUNNER" confirm "$ROUND_ID" < delivered.json
 ```
 
-Between those commands, insert the returned values through the project's ordinary text binding or authoring path. Read the same values back from the rendered view, its visible text nodes, the native UI tree, or the exported document to produce `delivered.json`. For manuscript paragraphs select `--kind body`. Confirmation records a usable answer key only when the actual values match. A retry uses the same draw. Page loads and builds do not run the helper.
+Use `--kind body` for manuscript paragraphs. Apply the selected spellings through the ordinary UI binding or document editor while this round is still pending, then read them back from the rendered view, native UI tree, or exported document. Supply that readback to `confirm`. Discard a stale plan after stop. On an interrupted delivery, compare the current artifact with the existing draw and preserve user edits.
 
-For a plain UTF-8 or Markdown manuscript, edit the actual file in place with `plant FILE --span 'exact eligible passage'`. Repeat `--span` to cover multiple passages in one draw. The helper also accepts `--pair WORD MISSPELLING` for a simple spelling slip in vocabulary outside the built-in list. Restrict selections to the requested text even when the file contains other prose.
+**Manual fixes and hints.** For an active screen or formatted document, `status` gives the artifact, round ID, and outstanding location keys. Read those passages again from the actual view or document. Run `check "$ROUND_ID" < current.json` or use the same fresh values directly with `hint "$ROUND_ID" --fields < current.json`. An omitted key means unobserved. Send an empty value only for a passage whose removal you verified. For plain manuscripts, just run `hint`. If asked for the exact answer, use `reveal` with the same inputs. Never substitute a cached copy for a current reading.
 
-## Hints and answers
+**Stopping and restoring.** `stop` restores a plain manuscript in place. For a screen or formatted document, it freezes the round and returns the locations to restore. Read their current text, run `restore "$ROUND_ID" < current.json`, and immediately apply just the returned spelling changes to those passages. Re-read the rendered or exported result and run `check "$ROUND_ID" < current.json` with that fresh readback. Finish the stop request in the same turn. A `restoring` state blocks planting, including on retries. If a passage is inaccessible or ambiguous, keep restoration pending and identify that passage to the user. Only report a successful stop once restoration is verified.
 
-For a saved round, run `python3 "$RUNNER" --lang ko hint "$ROUND_ID"` or `reveal "$ROUND_ID"` in the reader's language. For an in-place manuscript, its path also works. A hint points to one location. A reveal gives each planted spelling and correction as delivered. Say plainly when the count was zero. A request for the answer goes straight to the reveal. Correct the deliverable only when asked to edit it.
+## Hosts without a shell
 
-## Project instructions without a shell
+Keep the same three commands and project scope. Use a private project record for the armed flag, target, and chosen locations. An absent record starts off. On start, mark one round armed. When the target is ready, randomly choose 0–2 eligible slips once, record their original and changed spellings and locations, and edit the actual artifact. Keep the record outside the published text, source code, comments, and chat replies. Read back the result before marking it delivered. On later work or a hint, compare each recorded spelling in its actual passage, retire fixed slips, and close the round when none remain. On stop, restore only the remaining recorded slips in the current copy, verify the result, then close the record. If state cannot be recovered, leave planting off.
 
-This section also works when this file alone is saved in an AI's project instructions or the host cannot run the helper. Apply the same scope automatically. When a portable receipt is already present, use this method for recall even if Python is available.
-
-1. Finish the clean copy. For its main language, choose two different rows below whose right-hand forms are absent from the entire original text. Prefer rows with a left-hand form in the eligible content. If fewer than two rows qualify, use `X` for each empty slot.
-2. Choose zero, one, or two feasible rows. For each chosen row change exactly one eligible occurrence, preserving surrounding text. The other row, if unused, is a decoy. Keep the two row letters in a fixed-length receipt such as `RT-EN-BF`, independently of the count. A short project note or the project conversation can hold it together with the deliverable's identity. Keep receipts outside the product UI, manuscript, and code.
-3. To recall, consult the original delivered text and that receipt. Look only for the indicated right-hand forms in that language. Each present form identifies one planted location and its correction. An absent form contributes zero. If either the original text or the receipt is unavailable, request that specific item instead of guessing. Honor initial capitalization of English words.
+Previously published guides can carry a portable receipt such as `RT-EN-BF`. The two letters identify possible spellings in the table. Only the indicated misspellings present in the current visible text count. `X` is an empty slot. An existing receipt can answer a question about that guide without starting a project round.
 
 | Row | KO | JA | EN |
 | --- | --- | --- | --- |

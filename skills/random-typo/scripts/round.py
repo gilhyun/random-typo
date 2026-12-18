@@ -13,6 +13,8 @@ import sys
 import tempfile
 
 from prose import is_prose_file, visible_prose
+from sessions import (anchors, artifact, available, current, deliver, location, open_store, refresh,
+                      request_stop, restored_values, save_draw, start_round, status, word_pattern)
 
 
 # Use known misspellings so that a random edit cannot turn one fact into another.
@@ -46,7 +48,12 @@ MESSAGES = {
         "parts": ("the beginning", "the middle", "the end"),
         "hint": "Look near {part} of the delivered text.",
         "field_hint": "Look around {field}.",
-        "place": "Line {line}, column {column} at delivery",
+        "place": "Line {line}, column {column}",
+        "off": "No review is running.", "armed": "Ready for the current or next deliverable.",
+        "running": "This review is already running.", "waiting": "The round is waiting for its first deliverable.",
+        "done": "You have fixed all the planted typos.",
+        "stopped": "Review stopped.",
+        "readback": "Read the current artifact before giving a hint.",
         "missing": "I have no saved answer key for that item here.",
         "pending": "This round has not been confirmed in the deliverable yet.",
     },
@@ -55,7 +62,12 @@ MESSAGES = {
         "parts": ("앞부분", "가운데 부분", "뒷부분"),
         "hint": "전달한 글의 {part}을 살펴보세요.",
         "field_hint": "‘{field}’ 주변을 살펴보세요.",
-        "place": "전달 당시 {line}행 {column}열",
+        "place": "{line}행 {column}열",
+        "off": "진행 중인 오타 검수가 없어요.", "armed": "오타 검수를 시작했어요.",
+        "running": "이미 오타 검수 중이에요.", "waiting": "아직 검수할 작업물을 기다리고 있어요.",
+        "done": "심었던 오타를 모두 고쳤어요.",
+        "stopped": "오타 검수를 종료했어요.",
+        "readback": "힌트를 주기 전에 현재 작업물의 문구를 확인하세요.",
         "missing": "여기에는 이 작업물의 정답 기록이 없어요.",
         "pending": "이 회차는 아직 작업물에 반영됐는지 확인되지 않았어요.",
     },
@@ -64,7 +76,12 @@ MESSAGES = {
         "parts": ("冒頭付近", "中ほど", "終わりのほう"),
         "hint": "お渡しした文章の{part}を見てください。",
         "field_hint": "「{field}」のあたりを見てください。",
-        "place": "お渡しした時点の{line}行{column}文字目",
+        "place": "{line}行{column}文字目",
+        "off": "進行中の誤字チェックはありません。", "armed": "誤字チェックを開始しました。",
+        "running": "誤字チェックはすでに進行中です。", "waiting": "チェックする成果物を待っています。",
+        "done": "入れておいた誤字はすべて直っています。",
+        "stopped": "誤字チェックを終了しました。",
+        "readback": "ヒントを出す前に、現在の成果物の文言を確認してください。",
         "missing": "この環境には、その文章の解答記録がありません。",
         "pending": "この回は、成果物への反映がまだ確認できていません。",
     },
@@ -104,10 +121,10 @@ def candidates(text, spans, all_prose, pairs):
     searchable = visible_prose(text)
     hits = []
     for word, typo in spellings.items():
-        pattern = re.escape(word)
-        if word.isascii():
-            pattern = r"(?<![a-z])" + pattern + r"(?![a-z])"
-        for match in re.finditer(pattern, searchable, re.IGNORECASE | re.ASCII):
+        # Give each planted spelling an unambiguous identity during later review.
+        if word_pattern(typo).search(searchable):
+            continue
+        for match in word_pattern(word).finditer(searchable):
             if not any(lo <= match.start() and match.end() <= hi for lo, hi in ranges):
                 continue
             original = match.group()
@@ -130,43 +147,35 @@ def candidates(text, spans, all_prose, pairs):
 
 
 def draw_sites(sites):
-    count = secrets.randbelow(min(2, len(sites)) + 1)
-    return secrets.SystemRandom().sample(sites, count)
+    groups = {}
+    for field, site in sites:
+        groups.setdefault((field, site[2].casefold()), []).append((field, site))
+    count = secrets.randbelow(min(2, len(groups)) + 1)
+    rng = secrets.SystemRandom()
+    return [rng.choice(group) for group in rng.sample(list(groups.values()), count)]
 
 
 def apply_sites(text, selected):
+    if not selected:
+        return text, []
     edits = []
     shift = 0
+    initial = visible_prose(text)
     for start, original, typo in sorted(selected):
         offset = start + shift
         text = text[:offset] + typo + text[offset + len(original):]
-        edits.append(dict(start=start, original=original, typo=typo, offset=offset))
+        unique = len(word_pattern(original).findall(initial)) == 1
+        edits.append(dict(start=start, original=original, typo=typo, offset=offset, unique_original=unique))
         shift += len(typo) - len(original)
     for edit in edits:
         offset = edit.pop("offset")
-        prefix = text[:offset].removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-        edit.update(line=prefix.count("\n") + 1,
-                    column=len(prefix) - prefix.rfind("\n"),
-                    part=min(2, 3 * offset // len(text)))
+        edit.update(location(text, offset))
+        edit.update(anchors(text, offset, offset + len(edit["typo"])))
     return text, edits
 
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
-
-
-def open_store():
-    base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
-    folder = base / "random-typo"
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = folder / "rounds.sqlite3"
-    os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
-    db = sqlite3.connect(path, timeout=15)
-    db.row_factory = sqlite3.Row
-    db.execute("""CREATE TABLE IF NOT EXISTS rounds (
-        key TEXT PRIMARY KEY, target TEXT NOT NULL, before_hash TEXT NOT NULL,
-        after_hash TEXT NOT NULL, edits TEXT NOT NULL, delivered INTEGER NOT NULL)""")
-    return db
 
 
 def replace_file(path, data, original_hash):
@@ -194,43 +203,45 @@ def project_file(file, project):
 
 
 def plant(db, args):
-    target = project_file(args.file, args.project)
-    key = "id:" + args.id if args.id else "file:" + str(target)
-
-    # Commit the draw before editing. A retry can finish the same draw after a crash.
+    # Commit the draw before editing. Retries must use the same still-active session.
     with db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT target FROM rounds WHERE key = ?", (key,)).fetchone()
-        if row is None and not is_prose_file(target):
-            # Source, configuration and binary formats never enter the text editor.
-            db.execute("INSERT INTO rounds VALUES (?,?,?,?,?,1)",
-                       (key, str(target), "", "", "[]"))
-        elif row is None:
+        row = refresh(db, current(db, args.project))
+        if row is None or row["state"] not in ("armed", "active"):
+            return False
+        target = project_file(args.file, args.project)
+        if not is_prose_file(target):
+            return False
+        if row["state"] == "armed":
             data = target.read_bytes()
             text = data.decode("utf-8")
             sites = candidates(text, args.span, args.all_prose, args.pair)
-            output, edits = apply_sites(text, draw_sites(sites))
-            db.execute("INSERT INTO rounds VALUES (?,?,?,?,?,0)",
-                       (key, str(target), digest(data), digest(output.encode("utf-8")),
-                        json.dumps(edits, ensure_ascii=False)))
-        elif row["target"] != str(target):
-            raise ValueError("This round ID already belongs to a different file.")
+            selected = draw_sites((None, site) for site in sites)
+            output, edits = apply_sites(text, [site for _, site in selected])
+            save_draw(db, row, args.id, str(target), digest(data), digest(output.encode("utf-8")), edits)
+        elif row["target"] != str(target) or row["alias"] != args.id or row["delivered"]:
+            return False
+        session_id = row["id"]
 
     with db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT * FROM rounds WHERE key = ?", (key,)).fetchone()
-        if not row["delivered"]:
-            data = target.read_bytes()
-            current = digest(data)
-            if current != row["after_hash"]:
-                if current != row["before_hash"]:
-                    raise ValueError("The file changed since the draw. Keep your edits and use a fresh round ID.")
-                text = data.decode("utf-8")
-                for edit in reversed(json.loads(row["edits"])):
-                    start = edit["start"]
-                    text = text[:start] + edit["typo"] + text[start + len(edit["original"]):]
-                replace_file(target, text.encode("utf-8"), current)
-            db.execute("UPDATE rounds SET delivered = 1 WHERE key = ?", (key,))
+        row = current(db, args.project)
+        if row["id"] != session_id or row["state"] != "active" or row["delivered"]:
+            return False
+        if not available(row):
+            raise ValueError("The project manuscript moved before delivery.")
+        data = target.read_bytes()
+        checksum = digest(data)
+        if checksum != row["after_hash"]:
+            if checksum != row["before_hash"]:
+                raise ValueError("The manuscript changed before delivery. Preserve the edits and stop this round.")
+            text = data.decode("utf-8")
+            for edit in reversed(json.loads(row["edits"])):
+                start = edit["start"]
+                text = text[:start] + edit["typo"] + text[start + len(edit["original"]):]
+            replace_file(target, text.encode("utf-8"), checksum)
+        deliver(db, row)
+        return True
 
 
 def read_fields(stream):
@@ -251,19 +262,22 @@ def fields_hash(fields):
     return digest(data.encode("utf-8"))
 
 
-def prepare(db, round_id, kind, artifact, fields, pairs):
+def prepare(db, round_id, kind, file, fields, pairs, project):
     """Draw once across the visible values. Keys and source files are never edited."""
-    key = "id:" + round_id
-    target = kind + ":" + str(Path(artifact).resolve(strict=True))
-    before = fields_hash(fields)
     output = fields.copy()
     with db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT * FROM rounds WHERE key = ?", (key,)).fetchone()
-        if row is not None:
+        row = refresh(db, current(db, project))
+        if row is None or row["state"] not in ("armed", "active"):
+            return output
+        target = kind + ":" + str(project_file(file, project))
+        before = fields_hash(fields)
+        if row["state"] == "active":
+            if row["alias"] != round_id:
+                return output
             if row["target"] != target:
                 raise ValueError("This round ID belongs to another deliverable.")
-            if before == row["after_hash"]:
+            if row["delivered"] or before == row["after_hash"]:
                 return output
             if before != row["before_hash"]:
                 raise ValueError("This round belongs to different text. Preserve the current edits.")
@@ -282,22 +296,54 @@ def prepare(db, round_id, kind, artifact, fields, pairs):
         for field, selected in by_field.items():
             output[field], local_edits = apply_sites(fields[field], selected)
             edits.extend(dict(edit, field=field) for edit in local_edits)
-        db.execute("INSERT INTO rounds VALUES (?,?,?,?,?,0)",
-                   (key, target, before, fields_hash(output), json.dumps(edits, ensure_ascii=False)))
+        save_draw(db, row, round_id, target, before, fields_hash(output), edits)
     return output
 
 
-def confirm(db, round_id, fields):
+def confirm(db, round_id, fields, project):
     with db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT * FROM rounds WHERE key = ?", ("id:" + round_id,)).fetchone()
-        if row is None or not row["target"].startswith(("screen:", "body:")):
+        row = current(db, project)
+        if (row is None or row["state"] not in ("active", "done") or row["alias"] != round_id
+                or artifact(row)[0] == "file"):
             raise ValueError("No prepared content for that round.")
-        if not Path(row["target"].split(":", 1)[1]).is_file():
+        if row["delivered"]:
+            return
+        if not available(row):
             raise ValueError("The project artifact is no longer available.")
         if fields_hash(fields) != row["after_hash"]:
             raise ValueError("The delivered text differs from the prepared text.")
-        db.execute("UPDATE rounds SET delivered = 1 WHERE key = ?", (row["key"],))
+        deliver(db, row)
+
+
+def stop_round(db, project):
+    request_stop(db, project)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = current(db, project)
+        if row is not None and row["state"] == "restoring":
+            kind, path = artifact(row)
+            if kind == "file" and available(row):
+                target = project_file(path, project)
+                data = target.read_bytes()
+                text = data.decode("utf-8")
+                restored = restored_values(row, {None: text})[None]
+                if text != restored:
+                    replace_file(target, restored.encode("utf-8"), digest(data))
+    return status(db, project)
+
+
+def restore(db, project, round_id, fields):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = current(db, project)
+        if row is None or row["alias"] != round_id or row["state"] not in ("restoring", "stopped"):
+            raise ValueError("No matching request to restore this round.")
+        if row["state"] == "stopped":
+            return fields
+        if artifact(row)[0] == "file":
+            raise ValueError("Run stop to restore the manuscript in place.")
+        return restored_values(row, fields)
 
 
 def portable_edits(path):
@@ -327,20 +373,48 @@ def portable_edits(path):
     return sorted(edits, key=lambda edit: edit["start"])
 
 
-def recall(db, item, action, msg, project="."):
-    path = str((Path(project).expanduser() / Path(item).expanduser()).resolve())
-    row = db.execute("SELECT * FROM rounds WHERE key = ?", ("id:" + item,)).fetchone()
-    if row is None:
-        row = db.execute("SELECT * FROM rounds WHERE target IN (?, ?, ?) ORDER BY rowid DESC LIMIT 1",
-                         (path, "screen:" + path, "body:" + path)).fetchone()
-    if row is None:
-        edits = portable_edits(Path(path))
-        if edits is None:
-            raise ValueError(msg["missing"])
-    else:
+def legacy_edits(db, item, path, project, msg):
+    row = db.execute("""SELECT * FROM rounds WHERE key NOT LIKE 'session:%'
+        AND (key = ? OR target IN (?, ?, ?)) ORDER BY (key = ?) DESC, rowid DESC LIMIT 1""",
+        ("id:" + item, path, "screen:" + path, "body:" + path, "id:" + item)).fetchone()
+    if row is not None and artifact(row)[1].resolve().is_relative_to(Path(project).expanduser().resolve()):
         if not row["delivered"]:
             raise ValueError(msg["pending"])
-        edits = json.loads(row["edits"])
+        return json.loads(row["edits"])
+    edits = portable_edits(Path(path))
+    if edits is None:
+        raise ValueError(msg["missing"])
+    return edits
+
+
+def recall(db, item, action, msg, project=".", fields=None):
+    path = str((Path(project).expanduser() / Path(item).expanduser()).resolve()) if item else None
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = current(db, project)
+        matches = row is not None and (item is None or item == row["alias"] or
+                                       (row["target"] and path == str(artifact(row)[1])))
+        if not matches:
+            if item is None:
+                return msg["off"]
+            edits = legacy_edits(db, item, path, project, msg)
+        else:
+            if row["state"] == "armed":
+                return msg["waiting"]
+            if row["state"] == "stopped":
+                return msg["stopped"]
+            if row["state"] == "restoring":
+                raise ValueError(msg["readback"])
+            if not row["delivered"]:
+                raise ValueError(msg["pending"])
+            if row["state"] == "active" and not available(row):
+                raise ValueError(msg["readback"])
+            row = refresh(db, row, fields)
+            if row["state"] == "done":
+                return msg["zero"] if not json.loads(row["edits"]) else msg["done"]
+            edits = json.loads(row["remaining"])
+            if artifact(row)[0] != "file" and not all(e["field"] in (fields or {}) for e in edits):
+                raise ValueError(msg["readback"])
     if not edits:
         return msg["zero"]
     if action == "hint":
@@ -361,37 +435,56 @@ def main():
     parser.add_argument("--lang", choices=MESSAGES, default="en")
     parser.add_argument("--project", default=".", help="Root of the project containing the actual deliverable.")
     commands = parser.add_subparsers(dest="command", required=True)
-    start = commands.add_parser("plant", help="Draw once and edit the actual text in place.")
-    start.add_argument("file")
-    start.add_argument("--id", help="A project-qualified deliverable ID.")
-    scope = start.add_mutually_exclusive_group()
+    for name, aliases in (("start", ["스타트", "スタート"]), ("stop", ["종료", "終了"])):
+        commands.add_parser(name, aliases=aliases).set_defaults(command=name)
+    commands.add_parser("status", help="Read the project's current session and reconcile a plain manuscript.")
+    commands.add_parser("check", help="Reconcile current visible values from stdin.").add_argument("id")
+    commands.add_parser("restore", help="Restore planted slips in observed values from stdin.").add_argument("id")
+    manuscript = commands.add_parser("plant", help="Use the active round to edit the actual text in place.")
+    manuscript.add_argument("file")
+    manuscript.add_argument("--id", help="A project-qualified deliverable ID.")
+    scope = manuscript.add_mutually_exclusive_group()
     scope.add_argument("--span", action="append", default=[], help="Unique prose eligible for edits. Repeatable.")
     scope.add_argument("--all-prose", action="store_true", help="Consider visible prose throughout the file.")
-    start.add_argument("--pair", action="append", nargs=2, default=[], metavar=("WORD", "MISSPELLING"))
+    manuscript.add_argument("--pair", action="append", nargs=2, default=[], metavar=("WORD", "MISSPELLING"))
     content = commands.add_parser("prepare", help="Process only selected screen copy or manuscript paragraphs from stdin.")
     content.add_argument("--kind", choices=("screen", "body"), required=True)
     content.add_argument("--artifact", required=True, help="Existing component, document or exported file inside the project.")
     content.add_argument("--id", required=True)
     content.add_argument("--pair", action="append", nargs=2, default=[], metavar=("WORD", "MISSPELLING"))
     commands.add_parser("confirm", help="Verify the actual delivered values from stdin.").add_argument("id")
-    for action in ("hint", "reveal"):
-        commands.add_parser(action).add_argument("item", help="Original file path or exact round ID.")
+    for action, aliases in (("hint", ["힌트", "ヒント"]), ("reveal", [])):
+        command = commands.add_parser(action, aliases=aliases)
+        command.set_defaults(command=action)
+        command.add_argument("item", nargs="?", help="Defaults to the current project review.")
+        command.add_argument("--fields", action="store_true", help="Read freshly observed values from stdin.")
     args = parser.parse_args()
     msg = MESSAGES[args.lang]
     db = open_store()
     try:
-        if args.command == "plant":
-            plant(db, args)
-            print(msg["ready"])
+        if args.command == "start":
+            print(msg["armed"] if start_round(db, args.project) else msg["running"])
+        elif args.command == "stop":
+            result = stop_round(db, args.project)
+            print(json.dumps(result, ensure_ascii=False) if result["state"] == "restoring" else msg["stopped"])
+        elif args.command == "status":
+            print(json.dumps(status(db, args.project), ensure_ascii=False))
+        elif args.command == "check":
+            print(json.dumps(status(db, args.project, args.id, read_fields(sys.stdin)), ensure_ascii=False))
+        elif args.command == "restore":
+            print(json.dumps(restore(db, args.project, args.id, read_fields(sys.stdin)), ensure_ascii=False))
+        elif args.command == "plant":
+            if plant(db, args):
+                print(msg["ready"])
         elif args.command == "prepare":
-            artifact = project_file(args.artifact, args.project)
-            values = prepare(db, args.id, args.kind, artifact, read_fields(sys.stdin), args.pair)
+            values = prepare(db, args.id, args.kind, args.artifact, read_fields(sys.stdin), args.pair, args.project)
             print(json.dumps(values, ensure_ascii=False))
         elif args.command == "confirm":
-            confirm(db, args.id, read_fields(sys.stdin))
+            confirm(db, args.id, read_fields(sys.stdin), args.project)
             print(msg["ready"])
         else:
-            print(recall(db, args.item, args.command, msg, args.project))
+            fields = read_fields(sys.stdin) if args.fields else None
+            print(recall(db, args.item, args.command, msg, args.project, fields))
     finally:
         db.close()
 

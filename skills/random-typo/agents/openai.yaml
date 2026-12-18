@@ -1,5 +1,5 @@
 interface:
   display_name: "Random Typo"
-  short_description: "화면 문구와 원고 본문 · 画面と原稿 · UI copy and manuscripts"
+  short_description: "오타 검수 · 誤字チェック · Start, stop or get a typo hint"
 policy:
   allow_implicit_invocation: true
